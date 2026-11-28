@@ -324,5 +324,10 @@
   "bugs": {
     "url": "https://github.com/hayone1/craft-vscode/issues"
   },
-  "pricing": "Free"
+  "pricing": "Free",
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "^11.0.9"
+    }
+  }
 }
