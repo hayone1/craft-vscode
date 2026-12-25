@@ -10,13 +10,15 @@
  * The app's address. A `{app}` in the template stands for the app's name:
  * `https://{app}.example.com/`. A template without it is a base that serves every app under
  * `/<app>/`: `https://craft.example.com` gives `https://craft.example.com/photocraft/`.
+ * `exact` takes the template as the app's own address.
  * @param {string} template
  * @param {string} app
+ * @param {{exact?: boolean}} [o]
  */
-export function appAddress(template, app) {
+export function appAddress(template, app, { exact = false } = {}) {
   const t = String(template ?? "").trim();
   if (!t) return null;
-  const text = t.includes("{app}") ? t.replaceAll("{app}", app) : `${t.replace(/\/+$/, "")}/${app}/`;
+  const text = exact ? t : t.includes("{app}") ? t.replaceAll("{app}", app) : `${t.replace(/\/+$/, "")}/${app}/`;
   let url;
   try { url = new URL(text); } catch { throw new Error(`The apps' address isn't a URL: ${t}`); }
   if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error(`The apps' address must start with https:// or http://: ${t}`);

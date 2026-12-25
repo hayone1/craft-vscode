@@ -1,8 +1,8 @@
 {
   "name": "craft-vscode",
   "displayName": "Craft Apps",
-  "description": "Open the craft apps (PhotoCraft, VectorCraft, LightCraft, FilmCraft, EffectCraft) in editor panels, and let Claude Code, Codex, Gemini CLI or VS Code chat drive them over one local MCP server.",
-  "version": "0.7.0",
+  "description": "Open the craft apps (PhotoCraft, VectorCraft, LightCraft, FilmCraft, EffectCraft) and Blender in editor panels, and let Claude Code, Codex, Gemini CLI or VS Code chat drive them over a local MCP server.",
+  "version": "0.8.0",
   "publisher": "hayone1",
   "license": "MIT",
   "repository": {
@@ -23,7 +23,8 @@
     "gemini",
     "craft",
     "photocraft",
-    "code-server"
+    "code-server",
+    "blender"
   ],
   "main": "./dist/extension.js",
   "extensionKind": [
@@ -31,7 +32,8 @@
   ],
   "activationEvents": [
     "onStartupFinished",
-    "onWebviewPanel:craft.app"
+    "onWebviewPanel:craft.app",
+    "onWebviewPanel:blender.app"
   ],
   "contributes": {
     "viewsContainers": {
@@ -40,6 +42,11 @@
           "id": "craft",
           "title": "Craft Apps",
           "icon": "media/craft.svg"
+        },
+        {
+          "id": "blender",
+          "title": "Blender",
+          "icon": "media/blender.svg"
         }
       ]
     },
@@ -55,6 +62,13 @@
           "id": "craft.appsExplorer",
           "name": "Craft Apps",
           "visibility": "collapsed"
+        }
+      ],
+      "blender": [
+        {
+          "id": "blender.app",
+          "name": "Blender",
+          "when": "craft.blender"
         }
       ]
     },
@@ -110,6 +124,17 @@
         "command": "craft.openInApp",
         "title": "Open in a Craft App",
         "category": "Craft"
+      },
+      {
+        "command": "blender.open",
+        "title": "Open Blender",
+        "category": "Blender",
+        "icon": "$(add)"
+      },
+      {
+        "command": "blender.openFile",
+        "title": "Open in Blender",
+        "category": "Blender"
       }
     ],
     "menus": {
@@ -118,12 +143,17 @@
           "command": "craft.open",
           "when": "view == craft.apps || view == craft.appsExplorer",
           "group": "navigation"
+        },
+        {
+          "command": "blender.open",
+          "when": "view == blender.app",
+          "group": "navigation"
         }
       ],
       "editor/title": [
         {
           "command": "craft.reload",
-          "when": "activeWebviewPanelId == craft.app",
+          "when": "activeWebviewPanelId == craft.app || activeWebviewPanelId == blender.app",
           "group": "navigation"
         }
       ],
@@ -132,11 +162,24 @@
           "command": "craft.openInApp",
           "when": "!explorerResourceIsFolder",
           "group": "navigation@90"
+        },
+        {
+          "command": "blender.openFile",
+          "when": "craft.blender && !explorerResourceIsFolder && resourceExtname =~ /^\\.(blend|glb|gltf|fbx|obj|stl|ply|svg)$/i",
+          "group": "navigation@91"
         }
       ],
       "commandPalette": [
         {
           "command": "craft.openInApp",
+          "when": "false"
+        },
+        {
+          "command": "blender.open",
+          "when": "craft.blender"
+        },
+        {
+          "command": "blender.openFile",
           "when": "false"
         }
       ]
@@ -148,6 +191,11 @@
           "type": "string",
           "default": "",
           "markdownDescription": "Where the apps are. `{app}` stands for the app's name: `https://{app}.example.com/`, or an internal address such as `http://craft-app-{app}.apps.svc.cluster.local:8080/` (see `craft.appProxy`). An address without `{app}` serves every app under `/<app>/`. Empty: the `CRAFT_APP_URL` environment variable."
+        },
+        "craft.blenderUrl": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Where Blender is (the `hayone/blender:remote` image), for example `https://blender.example.com/` or an internal address. Blender is not one of the craft apps: it gets its own icon in the activity bar and its own MCP server, `blender-web`. Empty: the `BLENDER_APP_URL` environment variable. Without either, the extension shows no Blender."
         },
         "craft.appProxy": {
           "type": "string",

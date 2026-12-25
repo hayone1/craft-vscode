@@ -7,6 +7,7 @@ test("an app's address from a template with {app}, or under a base", () => {
   assert.equal(appAddress("https://craft.example.com", "filmcraft").href, "https://craft.example.com/filmcraft/");
   assert.equal(appAddress("https://craft.example.com/apps/", "lightcraft").href, "https://craft.example.com/apps/lightcraft/");
   assert.equal(appAddress("http://localhost:8080/{app}/", "effectcraft").href, "http://localhost:8080/effectcraft/");
+  assert.equal(appAddress("http://blender.apps.svc:8080/", "blender", { exact: true }).href, "http://blender.apps.svc:8080/");
   assert.equal(appAddress("  ", "photocraft"), null);
   assert.throws(() => appAddress("craft.example.com", "photocraft"), /isn't a URL/);
   assert.throws(() => appAddress("ftp://{app}.example.com", "photocraft"), /https:\/\/ or http:\/\//);
