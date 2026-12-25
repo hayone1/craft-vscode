@@ -10,6 +10,9 @@
 // answers "craft-embed:session". The hello also lends the workspace's files to the page
 // (files.mjs): the page asks with "craft-embed:files", the webview passes each request here and
 // the answer back.
+//
+// Blender uses the same panels, proxy and relay, but it is not one of the craft apps: it has its own
+// address (craft.blenderUrl), side bar entry, commands and MCP server.
 import { randomBytes } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
@@ -29,6 +32,9 @@ const CATALOG = {
 };
 const VIEW_TYPE = "craft.app";
 const SERVER = "craft";
+const BLENDER = { name: "blender", title: "Blender" };
+const BLENDER_VIEW_TYPE = "blender.app";
+const BLENDER_SERVER = "blender-web"; // "blender" is the usual name of a desktop Blender's MCP server
 
 const settings = () => vscode.workspace.getConfiguration("craft");
 // Where the apps are: https://{app}.example.com/, or a base that serves each app under /<app>/.
@@ -36,7 +42,12 @@ const settings = () => vscode.workspace.getConfiguration("craft");
 // craft-web-gateway; such an address still works as a base.
 const appTemplate = () => String(settings().get("appUrl") || process.env.CRAFT_APP_URL
   || settings().get("hubUrl") || process.env.CRAFT_HUB_URL || "").trim();
-const appUrl = (app) => appAddress(appTemplate(), app);
+// Blender's own address, used as it is. Empty: Blender doesn't show here, but it is still no craft app.
+const blenderUrl = () => String(settings().get("blenderUrl") || process.env.BLENDER_APP_URL || "").trim();
+const isBlender = (app) => app === BLENDER.name;
+const shownOwnApps = () => (blenderUrl() ? [BLENDER] : []);
+const hasAddress = (app) => Boolean(isBlender(app) ? blenderUrl() : appTemplate());
+const appUrl = (app) => (isBlender(app) ? appAddress(blenderUrl(), app, { exact: true }) : appAddress(appTemplate(), app));
 // craft-mcp's public address and a token from its MINT_TOKENS: the panel makes its tab's relay
 // connection itself. Without them, the panel lends its files but no agent drives the app.
 const relayUrl = () => String(settings().get("relayUrl") || process.env.CRAFT_RELAY_URL || "").trim().replace(/\/+$/, "");
@@ -50,10 +61,10 @@ const apps = () => {
   const list = Array.isArray(names) && names.length ? names : env.length ? env : DEFAULT_APPS;
   // craft.showApps: {app: false} hides an app everywhere: the list, the picker and the agents.
   const shown = settings().get("showApps") ?? {};
-  return list.map((n) => String(n).trim().toLowerCase()).filter((n) => /^[a-z0-9-]+$/.test(n) && shown[n] !== false)
+  return list.map((n) => String(n).trim().toLowerCase()).filter((n) => /^[a-z0-9-]+$/.test(n) && shown[n] !== false && !isBlender(n))
     .map((name) => ({ name, title: CATALOG[name] ?? name[0].toUpperCase() + name.slice(1) }));
 };
-const titleOf = (app) => apps().find((a) => a.name === app)?.title ?? CATALOG[app] ?? app;
+const titleOf = (app) => (isBlender(app) ? BLENDER.title : undefined) ?? apps().find((a) => a.name === app)?.title ?? CATALOG[app] ?? app;
 
 let log;
 /** @type {Map<string, vscode.WebviewPanel>} */
@@ -115,11 +126,21 @@ export async function activate(context) {
     context.subscriptions.push(vscode.window.createTreeView(id, { treeDataProvider: tree, dragAndDropController: dropOnApp }));
   }
 
+  // Blender's own side bar entry. It shows when Blender has an address (the craft.blender context).
+  const blenderTree = { onDidChangeTreeData: changed.event, getTreeItem: (a) => item(a), getChildren: () => shownOwnApps() };
+  const dropOnBlender = {
+    ...dropOnApp, handleDrop: (target, data, stop) => dropOnApp.handleDrop(BLENDER, data, stop),
+  };
+  context.subscriptions.push(vscode.window.createTreeView("blender.app", { treeDataProvider: blenderTree, dragAndDropController: dropOnBlender }));
+  const showBlender = () => vscode.commands.executeCommand("setContext", "craft.blender", Boolean(blenderUrl()));
+  showBlender();
+
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   status.command = "craft.open";
   context.subscriptions.push(status, changed.event(() => {
-    const on = [...local.values()].filter((t) => t.state === "on").length;
-    status.text = `$(sparkle) Craft${local.size ? ` ${on}/${local.size}` : ""}`;
+    const tabs = [...local].filter(([app]) => !isBlender(app)).map(([, t]) => t);
+    const on = tabs.filter((t) => t.state === "on").length;
+    status.text = `$(sparkle) Craft${tabs.length ? ` ${on}/${tabs.length}` : ""}`;
     status.tooltip = follower ? "Craft apps (MCP served by another window)" : `Craft apps: MCP at ${mcpUrl()}`;
   }));
   status.show();
@@ -149,23 +170,28 @@ export async function activate(context) {
       const app = await pick();
       if (app) await openFilesIn(app, list);
     }),
+    vscode.commands.registerCommand("blender.open", () => open(BLENDER.name, false)),
+    vscode.commands.registerCommand("blender.openFile", async (uri, selected) => {
+      const list = (Array.isArray(selected) && selected.length ? selected : uri ? [uri] : []).map((u) => u.toString());
+      if (list.length) await openFilesIn(BLENDER.name, list);
+    }),
     vscode.commands.registerCommand("craft.registerAgents", () => registerAgents({ asked: true })),
     // The 0.1 name of the command above.
     vscode.commands.registerCommand("craft.registerClaudeCode", () => registerAgents({ asked: true })),
-    vscode.window.registerWebviewPanelSerializer(VIEW_TYPE, {
+    ...[VIEW_TYPE, BLENDER_VIEW_TYPE].map((type) => vscode.window.registerWebviewPanelSerializer(type, {
       deserializeWebviewPanel: async (panel, state) => {
         const app = state?.app;
-        if (typeof app === "string" && appTemplate()) await setup(panel, app);
+        if (typeof app === "string" && hasAddress(app)) await setup(panel, app);
         else panel.dispose();
       },
-    }),
+    })),
   );
 
   await serve(context);
   if (vscode.lm?.registerMcpServerDefinitionProvider && vscode.McpHttpServerDefinition) {
     context.subscriptions.push(vscode.lm.registerMcpServerDefinitionProvider("craft.mcp", {
       onDidChangeMcpServerDefinitions: definitionsChanged.event,
-      provideMcpServerDefinitions: () => [new vscode.McpHttpServerDefinition("Craft apps", vscode.Uri.parse(mcpUrl()), { Authorization: `Bearer ${token()}` })],
+      provideMcpServerDefinitions: () => servers().map((s) => new vscode.McpHttpServerDefinition(s.label, vscode.Uri.parse(s.url), { Authorization: `Bearer ${token()}` })),
     }));
   }
   watchAgents(context);
@@ -174,6 +200,13 @@ export async function activate(context) {
     vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration("craft.relayUrl") && sessions.clear()),
     vscode.workspace.onDidChangeConfiguration((e) =>
       (e.affectsConfiguration("craft.apps") || e.affectsConfiguration("craft.showApps")) && changed.fire()),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (!e.affectsConfiguration("craft.blenderUrl")) return;
+      showBlender();
+      changed.fire();
+      definitionsChanged.fire();
+      registerAgents({});
+    }),
     vscode.workspace.onDidGrantWorkspaceTrust(lendAgain),
     vscode.workspace.onDidChangeWorkspaceFolders(lendAgain),
   );
@@ -241,6 +274,11 @@ async function frameAddress(app) {
 // ---- the MCP server --------------------------------------------------------------------------
 const port = () => Number(settings().get("mcpPort")) || 47811;
 const mcpUrl = () => `http://127.0.0.1:${port()}/mcp`;
+// The MCP servers on that port: the craft apps' and, when there is a Blender, Blender's own.
+const servers = () => [
+  { name: SERVER, label: "Craft apps", url: mcpUrl() },
+  ...shownOwnApps().map((a) => ({ name: BLENDER_SERVER, label: a.title, url: `http://127.0.0.1:${port()}/${a.name}/mcp` })),
+];
 
 // code-server keeps a window's extension host running for hours after its browser tab is gone,
 // so the window that holds the port may be one nobody sees. Every window says when it was last
@@ -255,7 +293,7 @@ async function serve(context) {
     focusedAt = Date.now();
     if (follower) report();
   }));
-  bridge = new Bridge({ apps, open: route, token, refreshToken: loadToken, log: (s) => log.info(s), focusedAt: () => focusedAt, workspace: agentFiles });
+  bridge = new Bridge({ apps, ownApps: () => [BLENDER], open: route, token, refreshToken: loadToken, log: (s) => log.info(s), focusedAt: () => focusedAt, workspace: agentFiles });
   context.subscriptions.push({ dispose: () => bridge.close() });
   try {
     await bridge.listen(port());
@@ -314,7 +352,7 @@ async function poll(me) {
       // Not answered (a new token, or the server doesn't know this window yet): wait, then ask again.
       .then((r) => (r.ok ? r.json() : (r.status === 401 && loadToken(), null)), () => null);
     if (commands === null) await new Promise((r) => setTimeout(r, 5000));
-    for (const c of commands ?? []) if (c?.type === "open" && typeof c.app === "string") open(c.app, true);
+    for (const c of commands ?? []) if (c?.type === "open" && typeof c.app === "string") open(c.app, true).catch((e) => log.warn(`${c.app}: ${e.message}`));
   }
 }
 
@@ -349,22 +387,33 @@ async function registerAgents({ asked = false, anyWindow = asked }) {
   if (!follower && !bridge?.http?.listening) return; // the port belongs to something else
   if (syncing) await syncing.catch(() => {});
   loadToken(); // another window may have made a new token
-  syncing = syncAgents({ url: mcpUrl(), token: token(), name: SERVER, enabled: enabledAgents(), extraBins: { claude: bundledClaude() } });
+  // One server after the other: both write the same settings files.
+  syncing = (async () => {
+    const all = [];
+    for (const s of servers()) {
+      const done = await syncAgents({ url: s.url, token: token(), name: s.name, enabled: enabledAgents(), extraBins: { claude: bundledClaude() } });
+      all.push(...done.map((r) => ({ ...r, server: s })));
+    }
+    return all;
+  })();
   let results;
   try { results = await syncing; } finally { syncing = null; }
   for (const r of results) {
     if (r.state === "added" || r.state === "updated") {
-      log.info(`${r.label}: ${r.state} the ${SERVER} MCP server (${r.detail})`);
-      vscode.window.showInformationMessage(`Craft apps: ${r.label} now has the ${SERVER} MCP server. Start a new ${r.label} session to use it.`);
+      log.info(`${r.label}: ${r.state} the ${r.server.name} MCP server (${r.detail})`);
+      vscode.window.showInformationMessage(`${r.server.label}: ${r.label} now has the ${r.server.name} MCP server. Start a new ${r.label} session to use it.`);
     } else if (r.state === "failed") {
+      const key = `${r.id} ${r.server.name}`;
       log.warn(`${r.label}: ${r.detail}`);
-      if (asked || !warned.has(r.id)) vscode.window.showWarningMessage(`Craft apps: couldn't add the MCP server to ${r.label}: ${r.detail}`);
-      warned.add(r.id);
+      if (asked || !warned.has(key)) vscode.window.showWarningMessage(`${r.server.label}: couldn't add the MCP server to ${r.label}: ${r.detail}`);
+      warned.add(key);
     }
   }
   if (asked) {
     const word = { ok: "set up", added: "added", updated: "updated", failed: "failed", missing: "not installed", off: "turned off in craft.agents" };
-    vscode.window.showInformationMessage(`Craft apps MCP server: ${results.map((r) => `${r.label} ${word[r.state]}`).join(", ")}.`);
+    for (const s of servers()) {
+      vscode.window.showInformationMessage(`${s.label} MCP server: ${results.filter((r) => r.server.name === s.name).map((r) => `${r.label} ${word[r.state]}`).join(", ")}.`);
+    }
   }
 }
 
@@ -408,7 +457,12 @@ async function pick() {
 }
 
 async function open(app, fromAgent) {
-  if (!appTemplate()) {
+  if (isBlender(app) && !blenderUrl()) {
+    const problem = "Blender has no address here. Set craft.blenderUrl or BLENDER_APP_URL.";
+    if (fromAgent) throw new Error(problem);
+    return void vscode.window.showErrorMessage(problem);
+  }
+  if (!hasAddress(app)) {
     const url = await vscode.window.showInputBox({
       prompt: "Where the craft apps are: an address with {app} for the app's name, or one that serves every app under /<app>/",
       placeHolder: "https://{app}.example.com/", ignoreFocusOut: true,
@@ -419,7 +473,7 @@ async function open(app, fromAgent) {
   }
   const existing = panels.get(app);
   if (existing) return existing.reveal(undefined, fromAgent);
-  const panel = vscode.window.createWebviewPanel(VIEW_TYPE, titleOf(app), { viewColumn: vscode.ViewColumn.Active, preserveFocus: fromAgent }, {
+  const panel = vscode.window.createWebviewPanel(isBlender(app) ? BLENDER_VIEW_TYPE : VIEW_TYPE, titleOf(app), { viewColumn: vscode.ViewColumn.Active, preserveFocus: fromAgent }, {
     enableScripts: true, retainContextWhenHidden: true,
   });
   await setup(panel, app);
@@ -429,7 +483,7 @@ async function setup(panel, app) {
   panels.get(app)?.dispose();
   panels.set(app, panel);
   panel.title = titleOf(app);
-  panel.iconPath = vscode.Uri.joinPath(vscode.extensions.getExtension("hayone1.craft-vscode").extensionUri, "media", "app.svg");
+  panel.iconPath = vscode.Uri.joinPath(vscode.extensions.getExtension("hayone1.craft-vscode").extensionUri, "media", isBlender(app) ? "blender-tab.svg" : "app.svg");
   panel.webview.options = { enableScripts: true };
   panel.onDidDispose(() => {
     if (panels.get(app) !== panel) return;
@@ -477,7 +531,7 @@ async function relaySession(app) {
     return await sessions.get(app);
   } catch (e) {
     log.warn(`${app}: no relay connection from ${relayUrl()}: ${e.message}`);
-    if (!relayWarned.has(e.message)) vscode.window.showWarningMessage(`Craft apps: ${e.message}. The app opens, but no agent can drive it.`);
+    if (!relayWarned.has(e.message)) vscode.window.showWarningMessage(`${titleOf(app)}: ${e.message}. The app opens, but no agent can drive it.`);
     relayWarned.add(e.message);
     return null;
   }
@@ -543,7 +597,8 @@ function problem(app, message) {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}';">
 <style nonce="${nonce}">body { margin: 24px; color: #ddd; background: #1c1c1c; font: 13px/1.5 var(--vscode-font-family, system-ui); }</style></head>
 <body><p>${esc(titleOf(app))} can't open: ${esc(message)}</p>
-<p>Set <code>craft.appUrl</code> (or <code>CRAFT_APP_URL</code>) to where the apps are, for example <code>https://{app}.example.com/</code>.</p></body></html>`;
+<p>${isBlender(app) ? "Set <code>craft.blenderUrl</code> (or <code>BLENDER_APP_URL</code>) to where Blender is, for example <code>https://blender.example.com/</code>."
+    : "Set <code>craft.appUrl</code> (or <code>CRAFT_APP_URL</code>) to where the apps are, for example <code>https://{app}.example.com/</code>."}</p></body></html>`;
 }
 
 function page(app, session, src) {
@@ -658,9 +713,9 @@ function page(app, session, src) {
 const waiting = new Map();
 async function openFilesIn(app, uris) {
   const reply = await files({ op: "drop", uris });
-  if (!reply.ok) return vscode.window.showErrorMessage(`Craft apps: ${reply.error}`);
+  if (!reply.ok) return vscode.window.showErrorMessage(`${titleOf(app)}: ${reply.error}`);
   const list = reply.value.files;
-  if (!list.length) return vscode.window.showInformationMessage("Craft apps: only files can be opened in an app, not folders.");
+  if (!list.length) return vscode.window.showInformationMessage(`${titleOf(app)}: only files can be opened in an app, not folders.`);
   waiting.set(app, [...(waiting.get(app) ?? []), ...list]);
   const ready = panels.has(app) && local.get(app)?.state === "on";
   await open(app, false);

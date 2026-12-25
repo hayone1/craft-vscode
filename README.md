@@ -58,6 +58,25 @@ an agent from the list, and the extension leaves that agent's settings alone.
 A Gemini `settings.json` that contains comments is not plain JSON. The extension doesn't rewrite
 such a file, because the rewrite would drop the comments. Add the server to that file by hand.
 
+## Blender
+
+The extension can also open [Blender in the browser](https://hub.docker.com/r/hayone/blender)
+(`hayone/blender:remote`). Blender is not one of the craft apps, so it stands on its own:
+
+- Blender has its own icon in the activity bar and its own editor panel. **Blender: Open Blender**
+  opens the panel. Right-click a 3D file in the explorer (`.blend`, `.glb`, `.fbx`, `.obj` and
+  others) and choose **Open in Blender** to open that file.
+- Blender has its own MCP server, `blender-web`, at `http://127.0.0.1:47811/blender/mcp`. The
+  server offers Blender's tools under their own names, such as `scene_info`, `execute_python` and
+  `render`. Five more tools are always there: `open`, `call`, `send_file`, `list_files` and
+  `get_file`. The extension adds this server to the coding agents too, with the same token. The
+  name `blender` stays free for a desktop Blender's MCP server.
+
+Set `craft.blenderUrl`, or `BLENDER_APP_URL` in the environment, to Blender's address. Without an
+address, the extension shows no Blender. Blender uses the same relay, proxy and workspace-file
+rules as the craft apps, which the next sections explain. The panel needs Chrome or Edge 137 or
+later with graphics acceleration on, because Blender runs on your computer.
+
 ## The MCP token
 
 The MCP server listens on `127.0.0.1`, so only programs on the same machine can reach the
@@ -323,6 +342,7 @@ itself. To choose the MCP token yourself, also set `CRAFT_MCP_TOKEN` in the agen
 | Setting | Default | |
 | --- | --- | --- |
 | `craft.appUrl` | `CRAFT_APP_URL` | Where the apps are, e.g. `https://{app}.example.com/`. `craft.hubUrl` and `CRAFT_HUB_URL`, the names before version 0.5, still work. |
+| `craft.blenderUrl` | `BLENDER_APP_URL` | Where Blender is, e.g. `https://blender.example.com/`. Empty: no Blender. |
 | `craft.relayUrl` | `CRAFT_RELAY_URL` | The relay's address, when the editor asks the relay itself. The token comes from `CRAFT_RELAY_TOKEN` or **Craft: Set the Relay Token**, which keeps the token in the editor's secret storage. |
 | `craft.apps` | `CRAFT_APPS`, else the five apps | The apps, in order. |
 | `craft.showApps` | every app on | A switch for each app. Turn an app off to hide it from the Craft Apps list, from **Craft: Open App** and from the coding agents. |

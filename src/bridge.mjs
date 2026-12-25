@@ -14,6 +14,10 @@
 //   craft_app_files   the files the app saved, exported or rendered in its tab
 //   craft_get_file    one of those into the workspace
 //
+// An app that is a product of its own (Blender) is not one of the craft apps: it has its own MCP
+// server on the same port, at /<app>/mcp. That server offers the app's tools under their own names,
+// plus open, call, send_file, list_files and get_file for that one app.
+//
 // No vscode import here, so the tests can run it in plain Node.
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
@@ -28,7 +32,7 @@ import {
   CallToolRequestSchema, ListToolsRequestSchema, ToolListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 
-const VERSION = "0.5.0";
+const VERSION = "0.8.0";
 // The relay gives a tab 120 s per request; a long tool call can report progress and go on.
 const CALL_TIMEOUT_MS = 10 * 60_000;
 const OPEN_TIMEOUT_MS = 90_000;
@@ -102,6 +106,51 @@ const STATIC = [
   },
 ];
 
+// The tools of an app with its own server, on top of the app's own.
+const ownTools = (title) => [
+  {
+    name: "open",
+    description: `Open ${title} in the editor (or show it if it is open) and wait until it is connected. Call it first: ${title}'s other tools appear once it is open. The user sees and can use ${title} while you work in it.`,
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "call",
+    description: `Call one of ${title}'s tools by name (open lists them). Use the tools directly instead when you have them.`,
+    inputSchema: {
+      type: "object",
+      properties: { tool: { type: "string" }, arguments: { type: "object", description: "The tool's arguments" } },
+      required: ["tool"],
+    },
+  },
+  {
+    name: "send_file",
+    description: `Copy a file from the editor's workspace into ${title}, as if the user dropped it there. Returns what ${title} did with it.`,
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string", description: "The file: an absolute path inside a workspace folder, or a path relative to the first workspace folder" } },
+      required: ["path"],
+    },
+  },
+  {
+    name: "list_files",
+    description: `List the files that ${title} saved, exported or rendered in its browser tab (newest last). Copy one into the workspace with get_file.`,
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "get_file",
+    description: `Copy a file that ${title} saved, exported or rendered into the editor's workspace. Takes the newest file of that name, and waits up to \`wait\` seconds for the file to appear.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: `The file's name as ${title} saved it` },
+        path: { type: "string", description: "Where to write it: an absolute path inside a workspace folder, or a path relative to the first workspace folder. An existing file is replaced." },
+        wait: { type: "number", description: `Seconds to wait for the file (default ${FILE_WAIT_S}, at most 600)` },
+      },
+      required: ["name", "path"],
+    },
+  },
+];
+
 // MCP clients (and the models behind them) accept [A-Za-z0-9_-]{1,64} for tool names.
 const toolName = (app, tool) => `${app}_${tool}`.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
 const text = (t, isError = false) => ({ content: [{ type: "text", text: t }], ...(isError ? { isError: true } : {}) });
@@ -113,6 +162,7 @@ export class Bridge {
   /**
    * @param {{
    *   apps: () => {name: string, title: string}[],
+   *   ownApps?: () => {name: string, title: string}[],   apps with their own server at /<name>/mcp
    *   open: (app: string) => Promise<void> | void,
    *   token?: () => string,          the bearer token every request but /healthz must carry; none: no check
    *   refreshToken?: () => void,     reloads the token (another window may have made a new one)
@@ -270,9 +320,25 @@ export class Bridge {
   }
 
   // ---- what MCP clients see ---------------------------------------------------------------
-  listTools() {
+  // An app with its own server, by name.
+  #own(app) {
+    return this.host.ownApps?.().find((a) => a.name === app);
+  }
+
+  #notOpen(app) {
+    const own = this.#own(app);
+    return own ? `${own.title} isn't open. Call open first.` : `${app || "That app"} isn't open. Call craft_open with app "${app}" first.`;
+  }
+
+  /** The tools of the craft server, or of the server of `own`. */
+  listTools(own) {
+    if (own) {
+      const fixed = ownTools(own.title);
+      return [...fixed, ...(this.tabs.get(own.name)?.tools ?? []).filter((t) => !fixed.some((f) => f.name === t.name))];
+    }
     const tools = [...STATIC];
     for (const [app, tab] of this.tabs) {
+      if (this.#own(app)) continue;
       for (const t of tab.tools) {
         tools.push({ ...t, name: toolName(app, t.name), description: `${tab.title}: ${t.description ?? t.name}` });
       }
@@ -280,7 +346,10 @@ export class Bridge {
     return tools;
   }
 
-  async callTool(name, args = {}, extra = {}) {
+  async callTool(name, args = {}, extra = {}, own = undefined) {
+    if (own) return this.#callOwn(own, name, args, extra);
+    const other = this.#own(args.app);
+    if (other && STATIC.some((t) => t.name === name)) return text(`${other.title} is not a craft app. It has its own MCP server.`, true);
     if (name === "craft_apps") return text(JSON.stringify(this.#status(), null, 2));
     if (name === "craft_open") return this.#open(String(args.app ?? ""));
     if (name === "craft_call") return this.#call(String(args.app ?? ""), String(args.tool ?? ""), args.arguments ?? {}, extra);
@@ -288,11 +357,21 @@ export class Bridge {
     if (name === "craft_app_files") return text(JSON.stringify(await this.#tabFiles(String(args.app ?? ""), { op: "list" }, extra), null, 2));
     if (name === "craft_get_file") return this.#getFile(String(args.app ?? ""), args.name, args.path, args.wait, extra);
     for (const [app, tab] of this.tabs) {
+      if (this.#own(app)) continue;
       const tool = tab.tools.find((t) => toolName(app, t.name) === name);
       if (tool) return this.#call(app, tool.name, args, extra);
     }
     const app = this.host.apps().find((a) => name.startsWith(`${a.name}_`));
     return text(app ? `${app.title} isn't open. Call craft_open with app "${app.name}" first.` : `No tool named ${name}.`, true);
+  }
+
+  async #callOwn({ name: app }, name, args, extra) {
+    if (name === "open") return this.#open(app);
+    if (name === "call") return this.#call(app, String(args.tool ?? ""), args.arguments ?? {}, extra);
+    if (name === "send_file") return this.#sendFile(app, args.path, extra);
+    if (name === "list_files") return text(JSON.stringify(await this.#tabFiles(app, { op: "list" }, extra), null, 2));
+    if (name === "get_file") return this.#getFile(app, args.name, args.path, args.wait, extra);
+    return this.#call(app, name, args, extra);
   }
 
   #status() {
@@ -310,7 +389,8 @@ export class Bridge {
   }
 
   async #open(app) {
-    const known = this.host.apps().find((a) => a.name === app);
+    const own = this.#own(app);
+    const known = own ?? this.host.apps().find((a) => a.name === app);
     if (!known) return text(`No app named "${app}". Apps: ${this.host.apps().map((a) => a.name).join(", ")}.`, true);
     await this.host.open(app);
     const ok = await this.#waitFor(() => this.tabs.get(app)?.client && this.tabs.get(app).tools.length > 0, OPEN_TIMEOUT_MS);
@@ -320,13 +400,13 @@ export class Bridge {
         ? `${known.title} is open but not connected yet (${tab.error ?? tab.state}). If the panel asks the user to sign in, they need to do that first.`
         : `${known.title} is open, but it hasn't connected. The user may need to sign in to the app in the panel.`, true);
     }
-    return text(`${known.title} is open and connected. Its tools (also offered directly as ${app}_<tool>):\n` +
+    return text(`${known.title} is open and connected. Its tools${own ? "" : ` (also offered directly as ${app}_<tool>)`}:\n` +
       tab.tools.map((t) => `- ${t.name}: ${t.description ?? ""}`).join("\n"));
   }
 
   async #call(app, tool, args, extra) {
     const tab = this.tabs.get(app);
-    if (!tab) return text(`${app} isn't open. Call craft_open with app "${app}" first.`, true);
+    if (!tab) return text(this.#notOpen(app), true);
     if (!tab.client) await tab.ready;
     if (!tab.client) return text(`${tab.title} is open but not connected (${tab.error ?? tab.state}).`, true);
     const run = () => tab.client.callTool({ name: tool, arguments: args }, undefined, {
@@ -347,7 +427,7 @@ export class Bridge {
   // One request to the tab's page through the relay's files endpoint: its result, or an Error.
   async #tabFiles(app, params, extra = {}) {
     const tab = this.tabs.get(app);
-    if (!tab) throw new Error(`${app || "That app"} isn't open. Call craft_open with app "${app}" first.`);
+    if (!tab) throw new Error(this.#notOpen(app));
     const url = tab.mcp.replace(/\/mcp\/?$/, "/files");
     const res = await httpFetch(url, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(params), signal: extra.signal,
@@ -364,7 +444,7 @@ export class Bridge {
 
   async #sendFile(app, path, extra) {
     if (!this.host.workspace) return text("This editor can't read its workspace files.", true);
-    if (!this.tabs.has(app)) return text(`${app || "That app"} isn't open. Call craft_open with app "${app}" first.`, true);
+    if (!this.tabs.has(app)) return text(this.#notOpen(app), true);
     const { name, bytes } = await this.host.workspace.read(String(path ?? ""));
     const upload = randomUUID();
     for (let at = 0; ; at += FILE_PART) {
@@ -378,10 +458,10 @@ export class Bridge {
 
   async #getFile(app, name, path, wait = FILE_WAIT_S, extra = {}) {
     if (!this.host.workspace) return text("This editor can't write its workspace files.", true);
-    if (typeof name !== "string" || !name) return text("Name the file to copy (craft_app_files lists them).", true);
+    if (typeof name !== "string" || !name) return text(`Name the file to copy (${this.#own(app) ? "list_files" : "craft_app_files"} lists them).`, true);
     if (typeof path !== "string" || !path) return text("Say where to write the file in the workspace.", true);
     const tab = this.tabs.get(app);
-    if (!tab) return text(`${app || "That app"} isn't open. Call craft_open with app "${app}" first.`, true);
+    if (!tab) return text(this.#notOpen(app), true);
     await this.host.workspace.check?.(path);
     const seconds =Math.min(Math.max(Number(wait ?? FILE_WAIT_S) || 0, 0), 600);
     const until = Date.now() + seconds * 1000;
@@ -431,10 +511,16 @@ export class Bridge {
     return sameToken(m[1], this.host.token());
   }
 
-  #server() {
-    const server = new Server({ name: "craft", version: VERSION }, {
+  #server(own) {
+    const server = new Server({ name: own?.name ?? "craft", version: VERSION }, {
       capabilities: { tools: { listChanged: true } },
-      instructions: "Drives the craft apps (PhotoCraft, VectorCraft, LightCraft, FilmCraft, EffectCraft) open in the user's editor. " +
+      instructions: own ? `Drives ${own.title} in the user's editor. Call open first, then use ${own.title}'s tools (or call). ` +
+        `The user watches ${own.title} while you work, so tell them what you are doing. ` +
+        `${own.title} runs in a browser tab and can't read the workspace's files: give it a file with send_file. ` +
+        "To get a file out, save, export or render it first, then call get_file with its name and the workspace path to write. " +
+        "Workspace paths are absolute paths inside a folder open in the editor, or relative to the first folder. " +
+        "Hidden folders and paths outside the folders are refused, and node_modules is read-only."
+        : "Drives the craft apps (PhotoCraft, VectorCraft, LightCraft, FilmCraft, EffectCraft) open in the user's editor. " +
         "Call craft_apps to see what is open, craft_open to open an app; then use its <app>_<tool> tools (or craft_call). " +
         "The user watches the app while you work, so tell them what you are doing. " +
         "Files: the apps run in a browser tab, not as desktop apps, so their --automation-read-root and " +
@@ -447,10 +533,10 @@ export class Bridge {
         "relative to the first folder; hidden folders and paths outside the folders are refused, and node_modules is " +
         "read-only. The editor's craft.workspaceFiles setting must allow it (readWrite, the default).",
     });
-    server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: this.listTools() }));
+    server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: this.listTools(own) }));
     server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
       try {
-        return await this.callTool(req.params.name, req.params.arguments ?? {}, extra);
+        return await this.callTool(req.params.name, req.params.arguments ?? {}, extra, own);
       } catch (e) {
         return text(String(e?.message ?? e), true);
       }
@@ -458,7 +544,7 @@ export class Bridge {
     return server;
   }
 
-  /** Serves MCP at http://127.0.0.1:<port>/mcp. Resolves with the port; rejects if it is taken. */
+  /** Serves MCP at http://127.0.0.1:<port>/mcp, and at /<app>/mcp for an own app. Resolves with the port; rejects if it is taken. */
   listen(port, hostname = "127.0.0.1") {
     const hosts = []; // filled in once the port is known
     this.http = createServer(async (req, res) => {
@@ -479,12 +565,14 @@ export class Bridge {
           return res.writeHead(204).end();
         }
         if (url.pathname === "/commands" && req.method === "GET") return this.#poll(url.searchParams.get("window") ?? "", res);
-        if (url.pathname !== "/mcp") return res.writeHead(404).end();
+        const own = this.host.ownApps?.().find((a) => url.pathname === `/${a.name}/mcp`);
+        if (url.pathname !== "/mcp" && !own) return res.writeHead(404).end();
         const id = req.headers["mcp-session-id"];
         let session = typeof id === "string" ? this.sessions.get(id) : undefined;
+        if (session && session.app !== own?.name) session = undefined;
         if (!session) {
           if (id) return res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32001, message: "Session not found" }, id: null }));
-          const server = this.#server();
+          const server = this.#server(own);
           const transport = new StreamableHTTPServerTransport({
             sessionIdGenerator: randomUUID,
             enableDnsRebindingProtection: true,
@@ -492,7 +580,7 @@ export class Bridge {
             onsessioninitialized: (sid) => this.sessions.set(sid, session),
           });
           transport.onclose = () => { if (transport.sessionId) this.sessions.delete(transport.sessionId); };
-          session = { server, transport };
+          session = { server, transport, app: own?.name };
           await server.connect(transport);
         }
         await session.transport.handleRequest(req, res);

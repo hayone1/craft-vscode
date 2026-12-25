@@ -85,6 +85,7 @@ before(async () => {
   opened = [];
   bridge = new Bridge({
     apps: () => APPS,
+    ownApps: () => [{ name: "blender", title: "Blender" }],
     // Opening a panel: the tab connects a moment later, as the webview's handshake would report.
     open: (app) => { opened.push(app); setTimeout(() => bridge.update(app, { mcp: fake.url("k2", app), state: "on", title: "VectorCraft" }), 50); },
     workspace: {
@@ -275,6 +276,49 @@ test("a relay without the files endpoint gets a clear answer", async () => {
   assert.equal(r.isError, true);
   assert.match(textOf(r), /relay doesn't take files for FilmCraft/);
   bridge.remove("filmcraft");
+});
+
+test("an app of its own has its own server, and the craft server leaves it out", async () => {
+  const blender = new Client({ name: "test", version: "1" });
+  const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/blender/mcp`));
+  await blender.connect(transport);
+  const own = async () => (await blender.listTools()).tools.map((t) => t.name);
+  const fixed = ["open", "call", "send_file", "list_files", "get_file"];
+  assert.deepEqual(await own(), fixed);
+  let r = await blender.callTool({ name: "draw", arguments: {} });
+  assert.equal(r.isError, true);
+  assert.match(textOf(r), /Blender isn't open\. Call open first/);
+
+  r = await blender.callTool({ name: "open", arguments: {} });
+  assert.match(textOf(r), /Blender is open and connected\. Its tools:\n/);
+  assert.deepEqual(await own(), [...fixed, "ui.inspect", "draw"]);
+  assert.equal(textOf(await blender.callTool({ name: "draw", arguments: { shape: "cube" } })), 'blender did draw {"shape":"cube"}');
+  assert.equal(textOf(await blender.callTool({ name: "call", arguments: { tool: "draw", arguments: { shape: "cone" } } })), 'blender did draw {"shape":"cone"}');
+
+  workspace.set("scene.glb", bytes(500));
+  assert.match(textOf(await blender.callTool({ name: "send_file", arguments: { path: "scene.glb" } })), /blender opened it/);
+  assert.equal(fake.given.at(-1).app, "blender");
+  fake.saved.set("scene.blend", bytes(700));
+  assert.match(textOf(await blender.callTool({ name: "list_files", arguments: {} })), /scene\.blend/);
+  await blender.callTool({ name: "get_file", arguments: { name: "scene.blend", path: "out/scene.blend" } });
+  assert.ok(workspace.get("out/scene.blend").equals(bytes(700)));
+
+  assert.ok(!(await names()).some((n) => n.startsWith("blender")), "no blender_* tools in the craft server");
+  const status = JSON.parse(textOf(await client.callTool({ name: "craft_apps", arguments: {} })));
+  assert.ok(!status.some((s) => s.app === "blender"));
+  r = await client.callTool({ name: "craft_open", arguments: { app: "blender" } });
+  assert.equal(r.isError, true);
+  assert.match(textOf(r), /not a craft app/);
+
+  // A session belongs to one server.
+  const crossed = await fetch(`http://127.0.0.1:${port}/mcp`, {
+    method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-session-id": transport.sessionId },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  assert.equal(crossed.status, 404);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/photocraft/mcp`, { method: "POST" })).status, 404);
+  await blender.close();
+  bridge.remove("blender");
 });
 
 test("only requests addressed to 127.0.0.1 or localhost are served", async () => {
