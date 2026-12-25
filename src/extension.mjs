@@ -42,11 +42,11 @@ const settings = () => vscode.workspace.getConfiguration("craft");
 // craft-web-gateway; such an address still works as a base.
 const appTemplate = () => String(settings().get("appUrl") || process.env.CRAFT_APP_URL
   || settings().get("hubUrl") || process.env.CRAFT_HUB_URL || "").trim();
-// Blender's own address, used as it is. Empty: there is no Blender here.
+// Blender's own address, used as it is. Empty: Blender doesn't show here, but it is still no craft app.
 const blenderUrl = () => String(settings().get("blenderUrl") || process.env.BLENDER_APP_URL || "").trim();
-const isBlender = (app) => app === BLENDER.name && Boolean(blenderUrl());
-const ownApps = () => (blenderUrl() ? [BLENDER] : []);
-const hasAddress = (app) => isBlender(app) || Boolean(appTemplate());
+const isBlender = (app) => app === BLENDER.name;
+const shownOwnApps = () => (blenderUrl() ? [BLENDER] : []);
+const hasAddress = (app) => Boolean(isBlender(app) ? blenderUrl() : appTemplate());
 const appUrl = (app) => (isBlender(app) ? appAddress(blenderUrl(), app, { exact: true }) : appAddress(appTemplate(), app));
 // craft-mcp's public address and a token from its MINT_TOKENS: the panel makes its tab's relay
 // connection itself. Without them, the panel lends its files but no agent drives the app.
@@ -64,7 +64,7 @@ const apps = () => {
   return list.map((n) => String(n).trim().toLowerCase()).filter((n) => /^[a-z0-9-]+$/.test(n) && shown[n] !== false && !isBlender(n))
     .map((name) => ({ name, title: CATALOG[name] ?? name[0].toUpperCase() + name.slice(1) }));
 };
-const titleOf = (app) => (app === BLENDER.name ? BLENDER.title : undefined) ?? apps().find((a) => a.name === app)?.title ?? CATALOG[app] ?? app;
+const titleOf = (app) => (isBlender(app) ? BLENDER.title : undefined) ?? apps().find((a) => a.name === app)?.title ?? CATALOG[app] ?? app;
 
 let log;
 /** @type {Map<string, vscode.WebviewPanel>} */
@@ -127,7 +127,7 @@ export async function activate(context) {
   }
 
   // Blender's own side bar entry. It shows when Blender has an address (the craft.blender context).
-  const blenderTree = { onDidChangeTreeData: changed.event, getTreeItem: (a) => item(a), getChildren: () => ownApps() };
+  const blenderTree = { onDidChangeTreeData: changed.event, getTreeItem: (a) => item(a), getChildren: () => shownOwnApps() };
   const dropOnBlender = {
     ...dropOnApp, handleDrop: (target, data, stop) => dropOnApp.handleDrop(BLENDER, data, stop),
   };
@@ -277,7 +277,7 @@ const mcpUrl = () => `http://127.0.0.1:${port()}/mcp`;
 // The MCP servers on that port: the craft apps' and, when there is a Blender, Blender's own.
 const servers = () => [
   { name: SERVER, label: "Craft apps", url: mcpUrl() },
-  ...ownApps().map((a) => ({ name: BLENDER_SERVER, label: a.title, url: `http://127.0.0.1:${port()}/${a.name}/mcp` })),
+  ...shownOwnApps().map((a) => ({ name: BLENDER_SERVER, label: a.title, url: `http://127.0.0.1:${port()}/${a.name}/mcp` })),
 ];
 
 // code-server keeps a window's extension host running for hours after its browser tab is gone,
@@ -293,7 +293,7 @@ async function serve(context) {
     focusedAt = Date.now();
     if (follower) report();
   }));
-  bridge = new Bridge({ apps, ownApps, open: route, token, refreshToken: loadToken, log: (s) => log.info(s), focusedAt: () => focusedAt, workspace: agentFiles });
+  bridge = new Bridge({ apps, ownApps: () => [BLENDER], open: route, token, refreshToken: loadToken, log: (s) => log.info(s), focusedAt: () => focusedAt, workspace: agentFiles });
   context.subscriptions.push({ dispose: () => bridge.close() });
   try {
     await bridge.listen(port());
@@ -352,7 +352,7 @@ async function poll(me) {
       // Not answered (a new token, or the server doesn't know this window yet): wait, then ask again.
       .then((r) => (r.ok ? r.json() : (r.status === 401 && loadToken(), null)), () => null);
     if (commands === null) await new Promise((r) => setTimeout(r, 5000));
-    for (const c of commands ?? []) if (c?.type === "open" && typeof c.app === "string") open(c.app, true);
+    for (const c of commands ?? []) if (c?.type === "open" && typeof c.app === "string") open(c.app, true).catch((e) => log.warn(`${c.app}: ${e.message}`));
   }
 }
 
@@ -457,6 +457,11 @@ async function pick() {
 }
 
 async function open(app, fromAgent) {
+  if (isBlender(app) && !blenderUrl()) {
+    const problem = "Blender has no address here. Set craft.blenderUrl or BLENDER_APP_URL.";
+    if (fromAgent) throw new Error(problem);
+    return void vscode.window.showErrorMessage(problem);
+  }
   if (!hasAddress(app)) {
     const url = await vscode.window.showInputBox({
       prompt: "Where the craft apps are: an address with {app} for the app's name, or one that serves every app under /<app>/",
